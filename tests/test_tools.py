@@ -19,6 +19,8 @@ from partner_center_mcp.config import Settings
 from partner_center_mcp.server import create_mcp_server
 
 EXPECTED_TOOLS = {
+    "csp_get_customer":{"required":{"customer_tenant_id"},"read_only":True},
+    "csp_get_customer_subscription":{"required":{"customer_tenant_id","subscription_id"},"read_only":True},
     "csp_list_customer_subscriptions": {"required": {"customer_tenant_id"}, "read_only": True},
     "csp_list_customers": {"required": set(), "read_only": True},
     "csp_update_customer_subscription_quantity": {

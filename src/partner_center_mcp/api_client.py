@@ -1,4 +1,5 @@
 import asyncio
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
 
 import httpx
@@ -15,13 +16,21 @@ _MAX_BACKOFF_SECONDS = 20.0
 # per-instance state, so this is safe to share across tenants/requests (see
 # server.py's contextvar-based credential isolation, which is what actually
 # keeps tenants apart).
+class RejectCookies(DefaultCookiePolicy):
+    def set_ok(self, cookie, request):
+        return False
+
+    def return_ok(self, cookie, request):
+        return False
+
+
 _http_client: httpx.AsyncClient | None = None
 
 
 def _get_http_client() -> httpx.AsyncClient:
     global _http_client
     if _http_client is None:
-        _http_client = httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=True)
+        _http_client = httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, cookies=CookieJar(policy=RejectCookies()))
     return _http_client
 
 
@@ -147,7 +156,7 @@ class PartnerCenterClient:
             return {"raw_response": resp.text}
 
     def _raise_for_status(self, resp: httpx.Response) -> None:
-        if resp.status_code >= 400:
+        if resp.status_code >= 300:
             try:
                 detail = resp.json()
                 if isinstance(detail, dict):

@@ -97,9 +97,10 @@ def create_mcp_server(settings: Settings) -> FastMCP:
         settings
     )
 
-    from .tools import customers, subscriptions
+    from .tools import customers, details, subscriptions
 
     subscriptions.register(mcp, client_factory)
     customers.register(mcp, client_factory)
+    details.register(mcp, client_factory)
 
     return mcp
