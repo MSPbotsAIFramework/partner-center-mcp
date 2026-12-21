@@ -1,4 +1,6 @@
+import re
 from collections.abc import Callable
+from datetime import date, datetime, timezone
 from typing import Annotated
 
 from mcp.server.fastmcp import FastMCP
@@ -39,6 +41,20 @@ def _invalid_quantity(quantity: object) -> bool:
     return True
 
 
+def _utc_day(value: object) -> date | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return date.fromisoformat(value)
+        if not re.match(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}", value):
+            return None
+        timestamp = datetime.fromisoformat(value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else ""))
+        return timestamp.astimezone(timezone.utc).date() if timestamp.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
 def register(mcp: FastMCP, client_factory: Callable[[], PartnerCenterClient | None]) -> None:
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def csp_list_customer_subscriptions(
@@ -54,8 +70,17 @@ def register(mcp: FastMCP, client_factory: Callable[[], PartnerCenterClient | No
                 description="Max subscriptions to return. Defaults to 50; capped at 200 regardless of the value passed."
             ),
         ] = None,
+        offer_contains: Annotated[str | None, Field(max_length=200)] = None,
+        status: Annotated[str | None, Field(max_length=60)] = None,
+        min_quantity: Annotated[int | None, Field(strict=True, ge=0)] = None,
+        end_from: str | None = None,
+        end_through: str | None = None,
     ) -> str:
-        """List every Partner Center subscription a CSP customer tenant has.
+        """List subscriptions and filter the returned page for a CSP customer.
+
+        Filter by offer substring, exact status (both case insensitive), minimum
+        quantity, or inclusive UTC commitment dates (YYYY-MM-DD).
+        total_count and has_more describe the unfiltered source.
 
         Returns id, offer_name, quantity, status, billing_cycle, unit_type,
         and commitment_end_date for each subscription the customer tenant
@@ -65,6 +90,16 @@ def register(mcp: FastMCP, client_factory: Callable[[], PartnerCenterClient | No
             return error_envelope(
                 "invalid_argument", "customer_tenant_id is required and must not be blank", False
             )
+
+        filtered = any(x is not None for x in (offer_contains, status, min_quantity, end_from, end_through))
+        if filtered and not re.fullmatch(r"[a-zA-Z0-9_-]+", customer_tenant_id):
+            return error_envelope("invalid_argument", "Invalid customer tenant id", False)
+        if any(x is not None and not x.strip() for x in (offer_contains, status)):
+            return error_envelope("invalid_argument", "Blank search value", False)
+        start, end = _utc_day(end_from), _utc_day(end_through)
+        if any(raw is not None and (day is None or day.isoformat() != raw)
+               for raw, day in ((end_from, start), (end_through, end))) or (start and end and start > end):
+            return error_envelope("invalid_argument", "Expected ordered YYYY-MM-DD dates", False)
 
         client = client_factory()
         if client is None:
@@ -83,6 +118,29 @@ def register(mcp: FastMCP, client_factory: Callable[[], PartnerCenterClient | No
 
         returned = [_map_subscription(item) for item in raw_items[:effective_limit]]
         has_more = total_count > len(returned)
+
+        if filtered:
+            def matches(row: dict) -> bool:
+                offer, state, qty = row["offer_name"], row["status"], row["quantity"]
+                if offer_contains and (
+                    not isinstance(offer, str) or offer_contains.strip().casefold() not in offer.casefold()
+                ):
+                    return False
+                if status and (not isinstance(state, str) or status.strip().casefold() != state.casefold()):
+                    return False
+                if min_quantity is not None and (_invalid_quantity(qty) or qty < min_quantity):
+                    return False
+                if start or end:
+                    day = _utc_day(row["commitment_end_date"])
+                    if not day or (start and day < start) or (end and day > end):
+                        return False
+                return True
+
+            items = [row for row in returned if matches(row)]
+            return dump_json_capped({
+                "items": items, "matched_in_page": len(items), "examined": len(returned),
+                "total_count": total_count, "has_more": has_more,
+            })
 
         return dump_json_capped(
             {"items": returned, "total_count": total_count, "has_more": has_more}

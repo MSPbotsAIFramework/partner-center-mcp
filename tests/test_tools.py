@@ -673,3 +673,33 @@ async def test_customers_persistent_503_maps_to_retryable_upstream_error():
 
     assert payload["error"]["code"] == "upstream_error"
     assert payload["error"]["retryable"] is True
+
+
+@pytest.mark.asyncio
+async def test_commitments_use_utc_and_original_page_only():
+    page = _subscriptions_page(5)
+    for row in page["items"]:
+        row.update(offerName="Standard", quantity=4, commitmentEndDate="2027-04-01T01:00:00+03:00")
+    page["items"][1]["quantity"] = False
+    page["items"][2]["status"] = "inactive"
+    page["items"][3]["commitmentEndDate"] = "invalid"
+    mcp, client = _register(result=page)
+    result = await _call(mcp, dict(customer_tenant_id="tenant-1", limit=4, offer_contains="tAnD",
+        status="ACTIVE", min_quantity=4, end_from="2027-03-31", end_through="2027-03-31"))
+    assert result["examined"] == 4 and result["matched_in_page"] == 1
+    assert result["total_count"] == 5 and result["has_more"]
+    assert result["items"][0]["id"] == page["items"][0]["id"]
+    assert client.calls == [("/customers/tenant-1/subscriptions", {})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filters", [
+    {"end_from": "2027-02-29"}, {"status": "  "}, {"offer_contains": ""},
+    {"end_from": "2027-04-01", "end_through": "2027-03-31"},
+    {"end_from": "2027-01-01T00:00:00Z"},
+])
+async def test_invalid_filters_before_request(filters):
+    mcp, client = _register(result=_ONE_SUBSCRIPTION)
+    result = await _call(mcp, {"customer_tenant_id": "tenant-1", **filters})
+    assert result["error"]["code"] == "invalid_argument"
+    assert not client.calls
