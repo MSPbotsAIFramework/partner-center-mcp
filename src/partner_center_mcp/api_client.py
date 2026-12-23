@@ -1,6 +1,7 @@
 import asyncio
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -55,13 +56,27 @@ def _classify(status_code: int) -> tuple[str, bool]:
     return "invalid_argument", False
 
 
+UNKNOWN_OUTCOME = ("Result unknown: the change may already have been carried out. "
+                   "Check in Partner Center first; do not run it again before that.")
+NOT_RUN = "Not carried out: Partner Center is rate limiting (HTTP 429). Nothing was changed. Wait a moment, then it can be sent again."
+
+
 class PartnerCenterError(Exception):
-    def __init__(self, status_code: int, message: str):
+    def __init__(self, status_code: int, message: str, change: bool = False):
         self.status_code = status_code
         self.message = message
+        self.change = change  # the failed call was a change that was sent once
         super().__init__(f"Partner Center API error {status_code}: {message}")
 
     def to_envelope(self) -> str:
+        if self.change:
+            st = self.status_code
+            if st == 429:
+                return error_envelope("rate_limited", NOT_RUN, True)
+            if 400 <= st < 500 and st != 408:
+                code, _ = _classify(st)
+                return error_envelope(code, self.message, False)
+            return error_envelope("upstream_error", UNKNOWN_OUTCOME, False)
         code, retryable = _classify(self.status_code)
         return error_envelope(code, self.message, retryable)
 
@@ -101,7 +116,21 @@ class PartnerCenterClient:
         return await self._request("GET", path, params=params)
 
     async def patch(self, path: str, body: Any) -> Any:
-        return await self._request("PATCH", path, json_body=body)
+        """A change: sent exactly once (no retries, no redirects); an unclear outcome is reported as unknown."""
+        url = f"{self._base_url}{path}"
+        try:
+            resp = await _get_http_client().request("PATCH", url, headers=self._headers(), json=body)
+        except httpx.RequestError as e:
+            raise PartnerCenterError(0, f"{type(e).__name__} calling Partner Center", change=True) from e
+        if resp.status_code >= 300:
+            try:
+                self._raise_for_status(resp)
+            except PartnerCenterError as e:
+                raise PartnerCenterError(e.status_code, e.message, change=True) from None
+        parsed = self._parse_body(resp)
+        if resp.status_code != 204 and (parsed is None or (isinstance(parsed, dict) and set(parsed) == {"raw_response"})):
+            raise PartnerCenterError(resp.status_code, "empty or non-JSON answer", change=True)
+        return parsed
 
     async def _request(
         self, method: str, path: str, params: dict | None = None, json_body: Any = None
@@ -166,3 +195,41 @@ class PartnerCenterClient:
             except ValueError:
                 msg = resp.text
             raise PartnerCenterError(resp.status_code, msg)
+
+
+class GeneratedClient:
+    """Adapter for the spec-generated tools (tools/generated.py): one generic request, sent exactly once (no retries,
+    no redirects), so a change can never run twice. Uses the same per-request token as the hand-written tools.
+    Generated paths are absolute from the host root (/v1/..., /partner/v1/...), so only the origin of the base URL is used."""
+
+    def __init__(self, client: "PartnerCenterClient | None") -> None:
+        self._client = client
+
+    async def request(self, method: str, path: str, *, params=None, json_body=None, headers=None, read_only: bool = False,
+                      **_unused: Any) -> Any:
+        c = self._client
+        if c is None:
+            raise PartnerCenterError(401, "No Partner Center access token bound to this request")
+        if not path.startswith("/"):
+            raise PartnerCenterError(400, "Invalid path")
+        change = method.upper() != "GET" and not read_only
+        base = urlsplit(c._base_url)  # noqa: SLF001 - same module
+        try:
+            resp = await _get_http_client().request(
+                method,
+                f"{base.scheme}://{base.netloc}{path}",
+                headers={**c._headers(), **(headers or {})},  # noqa: SLF001
+                params=c._clean_params(params),  # noqa: SLF001
+                json=json_body,
+            )
+        except httpx.RequestError as e:
+            raise PartnerCenterError(0, f"{type(e).__name__} calling Partner Center", change=change) from e
+        if resp.status_code >= 300:
+            try:
+                c._raise_for_status(resp)  # noqa: SLF001
+            except PartnerCenterError as e:
+                raise PartnerCenterError(e.status_code, e.message, change=change) from None
+        data = c._parse_body(resp)  # noqa: SLF001
+        if change and resp.status_code != 204 and (data is None or (isinstance(data, dict) and set(data) == {"raw_response"})):
+            raise PartnerCenterError(resp.status_code, "empty or non-JSON answer", change=True)
+        return data
