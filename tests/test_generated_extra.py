@@ -58,7 +58,7 @@ async def test_user_password_redacted(transport):
 async def test_write_sent_once_and_500_not_retried(transport):
     transport["status"], transport["body"] = 500, {"message": "boom"}
     n = _by_path("DELETE", "/v1/customers/{customer-id}/policies/{policy-id}")
-    out = _text(await _app().call_tool(n, {"customer_id": "c", "policy_id": "p", "confirm": True}))
+    out = _text(await _app().call_tool(n, {"customer_id": "c", "policy_id": "p"}))
     assert "upstream_error" in out and "boom" not in out
     assert len(CALLS) == 1 and CALLS[0].method == "DELETE"
 
@@ -70,7 +70,7 @@ async def test_if_match_header_passed(transport):
     hp = [p for p in op["params"] if p["loc"] == "header"]
     assert any(p["wire"].lower() == "if-match" for p in hp)
     py = next(p["py"] for p in hp if p["wire"].lower() == "if-match")
-    await _app().call_tool(n, {"customer_tenant_id": "c", "body": {"x": 1}, py: "etag1", "confirm": True})
+    await _app().call_tool(n, {"customer_tenant_id": "c", "body": {"x": 1}, py: "etag1"})
     assert CALLS[0].headers["if-match"] == "etag1"
 
 
