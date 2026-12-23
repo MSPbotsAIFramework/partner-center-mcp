@@ -68,7 +68,7 @@ class GatewayTokenMiddleware:
             _gateway_token_var.reset(ctx_token)
 
 
-def create_mcp_server(settings: Settings) -> FastMCP:
+def create_mcp_server(settings: Settings, check_grant=None) -> FastMCP:
     """Build the FastMCP server instance and register all Partner Center tools."""
     # DNS-rebinding protection is a browser-oriented safeguard that rejects
     # non-localhost Host headers with 421. Disable it so the server works
@@ -102,5 +102,12 @@ def create_mcp_server(settings: Settings) -> FastMCP:
     subscriptions.register(mcp, client_factory)
     customers.register(mcp, client_factory)
     details.register(mcp, client_factory)
+
+    # Spec-generated tools: every one (reads included) is off by default and only registered when the server
+    # supplies check_grant (explicit-grant gate); without it the catalogue is unchanged.
+    from .api_client import GeneratedClient
+    from .tools import generated
+
+    generated.register(mcp, lambda: GeneratedClient(client_factory()), check_grant=check_grant)
 
     return mcp

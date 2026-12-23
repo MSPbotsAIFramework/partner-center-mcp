@@ -166,3 +166,40 @@ class PartnerCenterClient:
             except ValueError:
                 msg = resp.text
             raise PartnerCenterError(resp.status_code, msg)
+
+
+def _redact_passwords(value: Any) -> Any:
+    """Drop any `password` field (e.g. passwordProfile.password of a created/read user) from a response before it
+    reaches the model."""
+    if isinstance(value, dict):
+        return {k: _redact_passwords(v) for k, v in value.items() if k.lower() != "password"}
+    if isinstance(value, list):
+        return [_redact_passwords(v) for v in value]
+    return value
+
+
+class GeneratedClient:
+    """Adapter for the spec-generated tools (tools/generated.py): one generic request, sent exactly once (no retries),
+    so a write can never run twice. Uses the same per-request token and base URL as the hand-written tools."""
+
+    def __init__(self, client: "PartnerCenterClient | None") -> None:
+        self._client = client
+
+    async def request(self, method: str, path: str, *, params=None, json_body=None, headers=None, **_unused: Any) -> Any:
+        c = self._client
+        if c is None:
+            raise PartnerCenterError(401, "No Partner Center access token bound to this request")
+        if not path.startswith("/"):
+            raise PartnerCenterError(400, "Invalid path")
+        try:
+            resp = await _get_http_client().request(
+                method,
+                f"{c._base_url}{path}",  # noqa: SLF001 - same module
+                headers={**c._headers(), **(headers or {})},  # noqa: SLF001
+                params=c._clean_params(params),  # noqa: SLF001
+                json=json_body,
+            )
+        except httpx.RequestError as e:
+            raise PartnerCenterError(0, f"{type(e).__name__} calling Partner Center") from e
+        c._raise_for_status(resp)  # noqa: SLF001
+        return _redact_passwords(c._parse_body(resp))  # noqa: SLF001
